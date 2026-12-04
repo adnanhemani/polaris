@@ -29,6 +29,7 @@ import org.apache.polaris.core.auth.PolarisPrincipal;
 import org.apache.polaris.core.config.FeatureConfiguration;
 import org.apache.polaris.core.config.RealmConfig;
 import org.apache.polaris.core.persistence.resolver.ResolutionManifestFactory;
+import org.apache.polaris.service.lineage.LineageAuthorizationResult.Disposition;
 import org.apache.polaris.service.lineage.api.OpenLineageBatchIngestResponse;
 import org.apache.polaris.service.lineage.api.PolarisLineageEvent;
 import org.apache.polaris.service.lineage.api.PolarisOpenLineageApiService;
@@ -144,7 +145,7 @@ public class OpenLineageAdapter implements PolarisOpenLineageApiService {
       }
       // Omissions are reported for every event that was not itself a failure, including the no-op
       // case: an event that authorized nothing is a success with everything omitted.
-      omitted += outcome.authorization().omittedCount();
+      omitted += outcome.authorization().countDatasetsWith(Disposition.OMITTED);
       switch (outcome.result()) {
         case ACCEPTED -> successful++;
         case REJECTED ->
@@ -190,8 +191,7 @@ public class OpenLineageAdapter implements PolarisOpenLineageApiService {
       return new Outcome(OpenLineageIngestResult.ACCEPTED, authorization);
     }
 
-    OpenLineage.BaseEvent authorizedEvent =
-        LineageEventFilter.retainAuthorized(rawEvent, authorization);
+    OpenLineage.BaseEvent authorizedEvent = authorization.removeOmitted(rawEvent);
     return new Outcome(
         provider.ingest(new OpenLineageIngestRequest(authorizedEvent)), authorization);
   }
@@ -203,9 +203,9 @@ public class OpenLineageAdapter implements PolarisOpenLineageApiService {
           case REJECTED -> Response.status(Response.Status.BAD_REQUEST);
           case UNAVAILABLE -> Response.status(Response.Status.SERVICE_UNAVAILABLE);
         };
-    LineageAuthorizationResult authorization = outcome.authorization();
-    if (authorization.omittedCount() > 0) {
-      builder.header(OMITTED_HEADER, authorization.omittedCount());
+    int omitted = outcome.authorization().countDatasetsWith(Disposition.OMITTED);
+    if (omitted > 0) {
+      builder.header(OMITTED_HEADER, omitted);
     }
     return builder.build();
   }
