@@ -18,13 +18,18 @@
  */
 package org.apache.polaris.service.lineage;
 
+import io.openlineage.server.OpenLineage;
 import jakarta.enterprise.context.RequestScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.Response;
 import java.util.ArrayList;
 import java.util.List;
+import org.apache.polaris.core.auth.PolarisAuthorizer;
+import org.apache.polaris.core.auth.PolarisPrincipal;
 import org.apache.polaris.core.config.FeatureConfiguration;
 import org.apache.polaris.core.config.RealmConfig;
+import org.apache.polaris.core.persistence.resolver.ResolutionManifestFactory;
+import org.apache.polaris.service.lineage.LineageAuthorizationResult.Disposition;
 import org.apache.polaris.service.lineage.api.OpenLineageBatchIngestResponse;
 import org.apache.polaris.service.lineage.api.PolarisLineageEvent;
 import org.apache.polaris.service.lineage.api.PolarisOpenLineageApiService;
@@ -34,35 +39,70 @@ import org.slf4j.LoggerFactory;
 /**
  * Adapter between the JAX-RS OpenLineage resource and the {@link OpenLineageIngestProvider}.
  *
- * <p>Responsible for translating the HTTP request context into an {@link OpenLineageIngestRequest}
- * and mapping the provider result back to a JAX-RS {@link Response}. Provider implementations do
- * not interact with JAX-RS types.
+ * <p>Responsible for authorizing the dataset references an event carries, translating the HTTP
+ * request context into an {@link OpenLineageIngestRequest}, and mapping the provider result back to
+ * a JAX-RS {@link Response}. Provider implementations do not interact with JAX-RS types.
  *
  * <p>Batch ingest is aggregated here rather than on the provider seam: the adapter fans a batch out
  * into per-event {@link OpenLineageIngestProvider#ingest} calls and assembles the per-event
  * outcomes into an {@link OpenLineageBatchIngestResponse}. This keeps the provider contract a
  * single event in / single result out.
  *
- * <p>When {@link FeatureConfiguration#ENABLE_OPENLINEAGE_INGEST} is disabled for the realm, both
- * endpoints return {@code 501 Not Implemented} without invoking the provider. The routes stay
- * mounted whenever the extension is assembled, so this flag is the runtime switch that turns ingest
- * on or off (and it also gates whether the endpoints are advertised during discovery).
+ * <h2>Authorization</h2>
  *
- * <p>Request-scoped context ({@link RealmConfig}) is injected rather than threaded through the
- * {@link PolarisOpenLineageApiService} methods.
+ * <p>Ingest authorization lives here and not in the provider. The provider is a pluggable SPI, and
+ * RBAC is not something each implementation should have to re-derive — nor something a deployment
+ * should be able to lose by swapping the provider out. The adapter hands the provider an event that
+ * has already had every unauthorized dataset removed, so the provider cannot persist one even if it
+ * ignores the contract entirely. See {@link LineageIngestAuthorizer}.
+ *
+ * <p>An event that names an existing Polaris entity the caller may not use is rejected as a whole:
+ * {@code 403} for a single event, a failed entry in a batch. Datasets that do not exist are left
+ * out of the event instead, and only their count is returned.
+ *
+ * <p>When {@link FeatureConfiguration#ENABLE_OPENLINEAGE_INGEST} is disabled for the realm, both
+ * endpoints return {@code 501 Not Implemented} without authorizing or invoking the provider. The
+ * routes stay mounted whenever the extension is assembled, so this flag is the runtime switch that
+ * turns ingest on or off (and it also gates whether the endpoints are advertised during discovery).
+ *
+ * <p>Request-scoped context ({@link RealmConfig}, {@link PolarisPrincipal}) is injected rather than
+ * threaded through the {@link PolarisOpenLineageApiService} methods.
  */
 @RequestScoped
 public class OpenLineageAdapter implements PolarisOpenLineageApiService {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(OpenLineageAdapter.class);
 
+  /**
+   * Advisory response header carrying the omitted count for the single-event endpoint, which has no
+   * response body to put it in. Emitted only when the count is non-zero.
+   */
+  static final String OMITTED_HEADER = "Polaris-Lineage-Omitted";
+
   private final OpenLineageIngestProvider provider;
   private final RealmConfig realmConfig;
+  private final LineageIngestAuthorizer lineageAuthorizer;
 
   @Inject
-  public OpenLineageAdapter(OpenLineageIngestProvider provider, RealmConfig realmConfig) {
+  public OpenLineageAdapter(
+      OpenLineageIngestProvider provider,
+      RealmConfig realmConfig,
+      PolarisPrincipal principal,
+      ResolutionManifestFactory resolutionManifestFactory,
+      PolarisAuthorizer authorizer) {
+    this(
+        provider,
+        realmConfig,
+        new LineageIngestAuthorizer(principal, resolutionManifestFactory, authorizer));
+  }
+
+  OpenLineageAdapter(
+      OpenLineageIngestProvider provider,
+      RealmConfig realmConfig,
+      LineageIngestAuthorizer lineageAuthorizer) {
     this.provider = provider;
     this.realmConfig = realmConfig;
+    this.lineageAuthorizer = lineageAuthorizer;
   }
 
   @Override
@@ -70,8 +110,11 @@ public class OpenLineageAdapter implements PolarisOpenLineageApiService {
     if (!openLineageEnabled()) {
       return Response.status(Response.Status.NOT_IMPLEMENTED).build();
     }
-    OpenLineageIngestResult result = ingestOne(event);
-    return toResponse(result);
+    LineageAuthorizationResult authorization = authorize(event);
+    if (authorization.isRejected()) {
+      return Response.status(Response.Status.FORBIDDEN).build();
+    }
+    return toResponse(ingest(event, authorization), authorization);
   }
 
   @Override
@@ -80,26 +123,37 @@ public class OpenLineageAdapter implements PolarisOpenLineageApiService {
       return Response.status(Response.Status.NOT_IMPLEMENTED).build();
     }
     int successful = 0;
-    int unexpectedFailures = 0;
+    int omitted = 0;
     List<OpenLineageBatchIngestResponse.FailedEvent> failed = new ArrayList<>();
 
     for (int i = 0; i < events.size(); i++) {
+      LineageAuthorizationResult authorization;
       OpenLineageIngestResult result;
       try {
-        result = ingestOne(events.get(i));
-      } catch (RuntimeException e) {
-        // Isolate each event so one throw cannot abort the batch. Non-retriable because the
-        // provider
-        // contract reserves UNAVAILABLE for transient failures. Only the first stack trace is
-        // logged so a provider failing on every event does not flood the log.
-        if (unexpectedFailures++ == 0) {
-          LOGGER.warn("Lineage event at batch index {} failed unexpectedly", i, e);
+        authorization = authorize(events.get(i));
+        if (authorization.isRejected()) {
+          // Not retriable: replaying the same event fails the same way until grants change.
+          failed.add(
+              new OpenLineageBatchIngestResponse.FailedEvent(i, false, "Event not authorized"));
+          continue;
         }
+        result = ingest(events.get(i), authorization);
+      } catch (RuntimeException e) {
+        // One bad event must not abort the batch. The ingest provider is a pluggable SPI that can
+        // throw anything, and the Iceberg exception mapper is registered globally across
+        // /api/openlineage/v1, so an escaping RuntimeException would otherwise be mapped into a
+        // single error response for the whole batch and lose the outcomes of every other event.
+        // Reported as non-retriable because the provider already models the transient case as
+        // UNAVAILABLE, so an unexpected throw is more likely deterministic; calling it retriable
+        // would invite a client to replay the batch forever.
+        LOGGER.warn("Lineage event at batch index {} failed unexpectedly", i, e);
         failed.add(
             new OpenLineageBatchIngestResponse.FailedEvent(
                 i, false, "Event could not be processed"));
         continue;
       }
+      // Omissions are counted for every event that reached the provider or was a no-op.
+      omitted += authorization.countDatasetsWith(Disposition.OMITTED);
       switch (result) {
         case ACCEPTED -> successful++;
         case REJECTED ->
@@ -110,13 +164,9 @@ public class OpenLineageAdapter implements PolarisOpenLineageApiService {
                     i, true, "Ingest backend unavailable"));
       }
     }
-    if (unexpectedFailures > 1) {
-      LOGGER.warn(
-          "{} of {} lineage events in the batch failed unexpectedly; only the first was logged",
-          unexpectedFailures,
-          events.size());
-    }
 
+    // Omitted datasets are not failures, so they do not influence the batch status: the existing
+    // SUCCESS/PARTIAL/FAILURE semantics continue to describe provider outcomes only.
     OpenLineageBatchIngestResponse.Status status;
     if (failed.isEmpty()) {
       status = OpenLineageBatchIngestResponse.Status.SUCCESS;
@@ -129,7 +179,8 @@ public class OpenLineageAdapter implements PolarisOpenLineageApiService {
     OpenLineageBatchIngestResponse body =
         new OpenLineageBatchIngestResponse(
             status,
-            new OpenLineageBatchIngestResponse.Summary(events.size(), successful, failed.size()),
+            new OpenLineageBatchIngestResponse.Summary(
+                events.size(), successful, failed.size(), omitted),
             failed);
     return Response.status(Response.Status.OK).entity(body).build();
   }
@@ -138,15 +189,37 @@ public class OpenLineageAdapter implements PolarisOpenLineageApiService {
     return realmConfig.getConfig(FeatureConfiguration.ENABLE_OPENLINEAGE_INGEST);
   }
 
-  private OpenLineageIngestResult ingestOne(PolarisLineageEvent event) {
-    return provider.ingest(new OpenLineageIngestRequest(event.event()));
+  private LineageAuthorizationResult authorize(PolarisLineageEvent event) {
+    return lineageAuthorizer.authorize(rawEvent(event));
   }
 
-  private static Response toResponse(OpenLineageIngestResult result) {
-    return switch (result) {
-      case ACCEPTED -> Response.status(Response.Status.CREATED).build();
-      case REJECTED -> Response.status(Response.Status.BAD_REQUEST).build();
-      case UNAVAILABLE -> Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
-    };
+  /** Hands the event to the provider with omitted datasets removed. Never called if rejected. */
+  private OpenLineageIngestResult ingest(
+      PolarisLineageEvent event, LineageAuthorizationResult authorization) {
+    if (authorization.isNoOp()) {
+      // Nothing left that is the caller's to assert: accept it, but record nothing.
+      return OpenLineageIngestResult.ACCEPTED;
+    }
+    return provider.ingest(
+        new OpenLineageIngestRequest(authorization.removeOmitted(rawEvent(event))));
+  }
+
+  private static OpenLineage.BaseEvent rawEvent(PolarisLineageEvent event) {
+    return event == null ? null : event.event();
+  }
+
+  private static Response toResponse(
+      OpenLineageIngestResult result, LineageAuthorizationResult authorization) {
+    Response.ResponseBuilder builder =
+        switch (result) {
+          case ACCEPTED -> Response.status(Response.Status.CREATED);
+          case REJECTED -> Response.status(Response.Status.BAD_REQUEST);
+          case UNAVAILABLE -> Response.status(Response.Status.SERVICE_UNAVAILABLE);
+        };
+    int omitted = authorization.countDatasetsWith(Disposition.OMITTED);
+    if (omitted > 0) {
+      builder.header(OMITTED_HEADER, omitted);
+    }
+    return builder.build();
   }
 }

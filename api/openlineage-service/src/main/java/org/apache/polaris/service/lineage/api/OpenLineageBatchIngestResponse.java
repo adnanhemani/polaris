@@ -65,16 +65,28 @@ public final class OpenLineageBatchIngestResponse {
     return failedEvents;
   }
 
-  /** Received/successful/failed counts for the batch. */
+  /**
+   * Received/successful/failed counts for the batch, plus the number of dataset references left out
+   * of otherwise successful events because they name a Polaris entity that does not exist.
+   *
+   * <p>An event that names an existing entity the caller may not use is a failed event, not an
+   * omission. An event whose datasets were all left out still counts as {@code successful}.
+   */
   public static final class Summary {
     private final int received;
     private final int successful;
     private final int failed;
+    private final int omitted;
 
     public Summary(int received, int successful, int failed) {
+      this(received, successful, failed, 0);
+    }
+
+    public Summary(int received, int successful, int failed, int omitted) {
       this.received = received;
       this.successful = successful;
       this.failed = failed;
+      this.omitted = omitted;
     }
 
     @JsonProperty("received")
@@ -90,6 +102,12 @@ public final class OpenLineageBatchIngestResponse {
     @JsonProperty("failed")
     public int failed() {
       return failed;
+    }
+
+    /** Dataset references left out because the entity they name does not exist. */
+    @JsonProperty("omitted")
+    public int omitted() {
+      return omitted;
     }
   }
 
