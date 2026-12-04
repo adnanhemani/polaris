@@ -282,10 +282,11 @@ so a namespace-scoped grant satisfies a table- or view-scoped check without a pe
 #### Authorization of OpenLineage ingest
 
 An OpenLineage event is an assertion about an edge, such as "this job read A and wrote B", so each
-dataset in an event is authorized on its own. A dataset the caller is not authorized for is left out
-of the event before it is recorded, and the rest of the event is kept. An event whose datasets are
-all left out succeeds and records nothing, so a lineage-only authorization gap does not fail the job
-that sent it.
+dataset in an event is checked on its own. If a dataset names a Polaris table or view that exists
+and the caller lacks the required privilege on it, the whole event is rejected: the single-event
+endpoint returns `403 Forbidden`, and the batch endpoint reports the event as failed. A dataset that
+names a table that does not exist is left out of the event instead, and the rest is recorded. An
+event whose datasets are all left out succeeds and records nothing.
 
 Polaris reads the catalog and the table name from the dataset's `catalog` and `symlinks` facets,
 which OpenLineage Spark sets for tables in an Iceberg REST catalog, and not from the dataset's own
@@ -307,11 +308,9 @@ on what the name resolves to:
   write-level privileges on them. `TABLE_CREATE` or `VIEW_CREATE` alone does not satisfy this check.
   An input that does not exist is left out; there is no fallback to its namespace.
 
-The response reports how many datasets were left out, and not which ones or why. A dataset that
-does not exist and one the caller may not access produce the same result, so the endpoint cannot be
-used to find out which tables exist. The batch endpoint returns the count as `summary.omitted`, and
-the single-event endpoint returns it in the `Polaris-Lineage-Omitted` response header when it is not
-zero.
+The response reports how many datasets were left out, but not which ones. The batch endpoint
+returns the count as `summary.omitted`, and the single-event endpoint returns it in the
+`Polaris-Lineage-Omitted` response header when it is not zero.
 
 ## RBAC example
 

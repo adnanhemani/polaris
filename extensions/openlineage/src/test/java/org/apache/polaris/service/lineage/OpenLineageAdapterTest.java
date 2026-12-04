@@ -127,12 +127,10 @@ class OpenLineageAdapterTest {
   class Authorization {
 
     @Test
-    void anUnreadableInputNeverReachesTheProviderButTheCallStillSucceeds() {
+    void anUnreadableInputRejectsTheWholeEvent() {
       // THE FORGERY VECTOR, end to end. A caller who can write cat.ns.dst must not be able to
-      // record
-      // that dst was derived from cat.ns.secret, which they cannot read. The event is still
-      // accepted.
-      when(provider.ingest(any())).thenReturn(OpenLineageIngestResult.ACCEPTED);
+      // record that dst was derived from cat.ns.secret, which exists and which they cannot read.
+      // The event is rejected and nothing reaches the provider.
       catalog.tableExists("cat", "ns", "secret");
       catalog.tableExists("cat", "ns", "dst");
       catalog.grant(INGEST_TABLE_LINEAGE, table("cat", "ns", "dst"));
@@ -144,16 +142,27 @@ class OpenLineageAdapterTest {
                       List.of(sparkInput("cat", "ns.secret")),
                       List.of(sparkOutput("cat", "ns.dst")))));
 
-      assertThat(response.getStatus()).isEqualTo(Response.Status.CREATED.getStatusCode());
+      assertThat(response.getStatus()).isEqualTo(Response.Status.FORBIDDEN.getStatusCode());
+      verify(provider, never()).ingest(any());
+    }
 
+    @Test
+    void aMissingInputIsLeftOutWhileTheRestOfTheEventIsForwarded() {
+      when(provider.ingest(any())).thenReturn(OpenLineageIngestResult.ACCEPTED);
+      catalog.tableExists("cat", "ns", "dst");
+      catalog.grant(INGEST_TABLE_LINEAGE, table("cat", "ns", "dst"));
+
+      Response response =
+          adapter.sendLineageEvent(
+              event(
+                  runEvent(
+                      List.of(sparkInput("cat", "ns.missing")),
+                      List.of(sparkOutput("cat", "ns.dst")))));
+
+      assertThat(response.getStatus()).isEqualTo(Response.Status.CREATED.getStatusCode());
       OpenLineage.RunEvent forwarded = (OpenLineage.RunEvent) capturedEvent();
       assertThat(forwarded.getInputs()).isEmpty();
-      assertThat(forwarded.getOutputs())
-          .extracting(OpenLineage.Dataset::getName)
-          .containsExactly("wh/ns/dst");
-      // Nothing in the forwarded event mentions the unreadable table at all, in either direction.
-      assertThat(allDatasetNames(forwarded)).doesNotContain("wh/ns/secret");
-
+      assertThat(allDatasetNames(forwarded)).containsExactly("wh/ns/dst");
       assertThat(response.getHeaderString(OpenLineageAdapter.OMITTED_HEADER)).isEqualTo("1");
     }
 
@@ -205,22 +214,18 @@ class OpenLineageAdapterTest {
     }
 
     @Test
-    void anEventThatAuthorizesNothingSucceedsAsANoOpWithoutCallingTheProvider() {
-      catalog.tableExists("cat", "ns", "a");
-      catalog.tableExists("cat", "ns", "b");
-      // No grants at all: everything is denied.
+    void anEventWhoseDatasetsAreAllMissingSucceedsAsANoOpWithoutCallingTheProvider() {
+      catalog.catalogExists("cat");
 
       Response response =
           adapter.sendLineageEvent(
               event(
                   runEvent(
-                      List.of(sparkInput("cat", "ns.a")),
-                      List.of(sparkOutput("cat", "ns.b"), sparkOutput("cat", "ns.missing")))));
+                      List.of(sparkInput("cat", "ns.a")), List.of(sparkOutput("cat", "ns.b")))));
 
       assertThat(response.getStatus()).isEqualTo(Response.Status.CREATED.getStatusCode());
       verify(provider, never()).ingest(any());
-      // One existing input and one missing output are omitted alike, plus the denied output.
-      assertThat(response.getHeaderString(OpenLineageAdapter.OMITTED_HEADER)).isEqualTo("3");
+      assertThat(response.getHeaderString(OpenLineageAdapter.OMITTED_HEADER)).isEqualTo("2");
     }
 
     @Test
@@ -356,7 +361,7 @@ class OpenLineageAdapterTest {
     }
 
     @Test
-    void anEventThatAuthorizesNothingCountsAsSuccessfulWithItsOmissionsInTheSummary() {
+    void aRejectedEventIsAFailedEntryAndTheRestOfTheBatchProceeds() {
       when(provider.ingest(any())).thenReturn(OpenLineageIngestResult.ACCEPTED);
       catalog.tableExists("cat", "ns", "denied");
 
@@ -364,19 +369,22 @@ class OpenLineageAdapterTest {
           adapter.sendLineageEventBatch(
               List.of(
                   event(datasetFreeEvent()),
-                  // Authorizes nothing: one existing-but-denied input, one nonexistent input.
-                  event(
-                      runEvent(
-                          List.of(sparkInput("cat", "ns.denied"), sparkInput("cat", "ns.missing")),
-                          List.of()))));
+                  // Names only a missing table: a no-op success with one omission.
+                  event(runEvent(List.of(sparkInput("cat", "ns.missing")), List.of())),
+                  // Names a table that exists and is not readable: rejected.
+                  event(runEvent(List.of(sparkInput("cat", "ns.denied")), List.of()))));
 
       OpenLineageBatchIngestResponse body = body(response);
-      assertThat(body.status()).isEqualTo(OpenLineageBatchIngestResponse.Status.SUCCESS);
-      assertThat(body.summary().received()).isEqualTo(2);
+      assertThat(body.status()).isEqualTo(OpenLineageBatchIngestResponse.Status.PARTIAL);
+      assertThat(body.summary().received()).isEqualTo(3);
       assertThat(body.summary().successful()).isEqualTo(2);
-      assertThat(body.summary().failed()).isZero();
-      assertThat(body.summary().omitted()).isEqualTo(2);
-      assertThat(body.failedEvents()).isEmpty();
+      assertThat(body.summary().failed()).isEqualTo(1);
+      assertThat(body.summary().omitted()).isEqualTo(1);
+      assertThat(body.failedEvents()).hasSize(1);
+      OpenLineageBatchIngestResponse.FailedEvent rejected = body.failedEvents().get(0);
+      assertThat(rejected.index()).isEqualTo(2);
+      assertThat(rejected.retriable()).isFalse();
+      assertThat(rejected.message()).isEqualTo("Event not authorized");
       // Only the dataset-free event had anything to forward.
       verify(provider).ingest(any());
     }
@@ -444,22 +452,20 @@ class OpenLineageAdapterTest {
     void theOmittedCountAccumulatesAcrossTheBatch() {
       when(provider.ingest(any())).thenReturn(OpenLineageIngestResult.ACCEPTED);
       catalog.tableExists("cat", "ns", "dst");
-      catalog.tableExists("cat", "ns", "denied");
       catalog.grant(INGEST_TABLE_LINEAGE, table("cat", "ns", "dst"));
 
-      PolarisLineageEvent partiallyAuthorized =
+      PolarisLineageEvent withAMissingInput =
           event(
               runEvent(
-                  List.of(sparkInput("cat", "ns.denied"), sparkInput("cat", "ns.missing")),
-                  List.of(sparkOutput("cat", "ns.dst"))));
+                  List.of(sparkInput("cat", "ns.missing")), List.of(sparkOutput("cat", "ns.dst"))));
 
       Response response =
-          adapter.sendLineageEventBatch(List.of(partiallyAuthorized, partiallyAuthorized));
+          adapter.sendLineageEventBatch(List.of(withAMissingInput, withAMissingInput));
 
       OpenLineageBatchIngestResponse body = body(response);
       assertThat(body.status()).isEqualTo(OpenLineageBatchIngestResponse.Status.SUCCESS);
       assertThat(body.summary().successful()).isEqualTo(2);
-      assertThat(body.summary().omitted()).isEqualTo(4);
+      assertThat(body.summary().omitted()).isEqualTo(2);
     }
   }
 

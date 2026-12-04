@@ -56,12 +56,9 @@ import org.slf4j.LoggerFactory;
  * has already had every unauthorized dataset removed, so the provider cannot persist one even if it
  * ignores the contract entirely. See {@link LineageIngestAuthorizer}.
  *
- * <p>An event that authorizes nothing is a no-op that still <em>succeeds</em>. Lineage is
- * observability data arriving out-of-band from a job that has already run, so failing the caller
- * over a lineage-only authorization gap would break the engine's job for a reason unrelated to the
- * work it did; and because ingest is idempotent, replaying the event after the grants are fixed
- * backfills what was skipped. What the caller gets back is one aggregate omitted count, never which
- * dataset was omitted or why — that would be a membership oracle over the catalog namespace.
+ * <p>An event that names an existing Polaris entity the caller may not use is rejected as a whole:
+ * {@code 403} for a single event, a failed entry in a batch. Datasets that do not exist are left
+ * out of the event instead, and only their count is returned.
  *
  * <p>When {@link FeatureConfiguration#ENABLE_OPENLINEAGE_INGEST} is disabled for the realm, both
  * endpoints return {@code 501 Not Implemented} without authorizing or invoking the provider. The
@@ -113,7 +110,11 @@ public class OpenLineageAdapter implements PolarisOpenLineageApiService {
     if (!openLineageEnabled()) {
       return Response.status(Response.Status.NOT_IMPLEMENTED).build();
     }
-    return toResponse(ingestOne(event));
+    LineageAuthorizationResult authorization = authorize(event);
+    if (authorization.isRejected()) {
+      return Response.status(Response.Status.FORBIDDEN).build();
+    }
+    return toResponse(ingest(event, authorization), authorization);
   }
 
   @Override
@@ -126,9 +127,17 @@ public class OpenLineageAdapter implements PolarisOpenLineageApiService {
     List<OpenLineageBatchIngestResponse.FailedEvent> failed = new ArrayList<>();
 
     for (int i = 0; i < events.size(); i++) {
-      Outcome outcome;
+      LineageAuthorizationResult authorization;
+      OpenLineageIngestResult result;
       try {
-        outcome = ingestOne(events.get(i));
+        authorization = authorize(events.get(i));
+        if (authorization.isRejected()) {
+          // Not retriable: replaying the same event fails the same way until grants change.
+          failed.add(
+              new OpenLineageBatchIngestResponse.FailedEvent(i, false, "Event not authorized"));
+          continue;
+        }
+        result = ingest(events.get(i), authorization);
       } catch (RuntimeException e) {
         // One bad event must not abort the batch. The ingest provider is a pluggable SPI that can
         // throw anything, and the Iceberg exception mapper is registered globally across
@@ -143,10 +152,9 @@ public class OpenLineageAdapter implements PolarisOpenLineageApiService {
                 i, false, "Event could not be processed"));
         continue;
       }
-      // Omissions are reported for every event that was not itself a failure, including the no-op
-      // case: an event that authorized nothing is a success with everything omitted.
-      omitted += outcome.authorization().countDatasetsWith(Disposition.OMITTED);
-      switch (outcome.result()) {
+      // Omissions are counted for every event that reached the provider or was a no-op.
+      omitted += authorization.countDatasetsWith(Disposition.OMITTED);
+      switch (result) {
         case ACCEPTED -> successful++;
         case REJECTED ->
             failed.add(new OpenLineageBatchIngestResponse.FailedEvent(i, false, "Event rejected"));
@@ -181,36 +189,37 @@ public class OpenLineageAdapter implements PolarisOpenLineageApiService {
     return realmConfig.getConfig(FeatureConfiguration.ENABLE_OPENLINEAGE_INGEST);
   }
 
-  private Outcome ingestOne(PolarisLineageEvent event) {
-    OpenLineage.BaseEvent rawEvent = event == null ? null : event.event();
-    LineageAuthorizationResult authorization = lineageAuthorizer.authorize(rawEvent);
-
-    if (authorization.isNoOp()) {
-      // Nothing in this event is the caller's to assert, so there is nothing to record. Accepted
-      // rather than refused: see the class javadoc.
-      return new Outcome(OpenLineageIngestResult.ACCEPTED, authorization);
-    }
-
-    OpenLineage.BaseEvent authorizedEvent = authorization.removeOmitted(rawEvent);
-    return new Outcome(
-        provider.ingest(new OpenLineageIngestRequest(authorizedEvent)), authorization);
+  private LineageAuthorizationResult authorize(PolarisLineageEvent event) {
+    return lineageAuthorizer.authorize(rawEvent(event));
   }
 
-  private static Response toResponse(Outcome outcome) {
+  /** Hands the event to the provider with omitted datasets removed. Never called if rejected. */
+  private OpenLineageIngestResult ingest(
+      PolarisLineageEvent event, LineageAuthorizationResult authorization) {
+    if (authorization.isNoOp()) {
+      // Nothing left that is the caller's to assert: accept it, but record nothing.
+      return OpenLineageIngestResult.ACCEPTED;
+    }
+    return provider.ingest(
+        new OpenLineageIngestRequest(authorization.removeOmitted(rawEvent(event))));
+  }
+
+  private static OpenLineage.BaseEvent rawEvent(PolarisLineageEvent event) {
+    return event == null ? null : event.event();
+  }
+
+  private static Response toResponse(
+      OpenLineageIngestResult result, LineageAuthorizationResult authorization) {
     Response.ResponseBuilder builder =
-        switch (outcome.result()) {
+        switch (result) {
           case ACCEPTED -> Response.status(Response.Status.CREATED);
           case REJECTED -> Response.status(Response.Status.BAD_REQUEST);
           case UNAVAILABLE -> Response.status(Response.Status.SERVICE_UNAVAILABLE);
         };
-    int omitted = outcome.authorization().countDatasetsWith(Disposition.OMITTED);
+    int omitted = authorization.countDatasetsWith(Disposition.OMITTED);
     if (omitted > 0) {
       builder.header(OMITTED_HEADER, omitted);
     }
     return builder.build();
   }
-
-  /** The provider result for one event, paired with what authorization decided about it. */
-  private record Outcome(
-      OpenLineageIngestResult result, LineageAuthorizationResult authorization) {}
 }

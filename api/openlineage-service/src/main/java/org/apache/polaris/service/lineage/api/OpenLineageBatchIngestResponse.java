@@ -66,15 +66,11 @@ public final class OpenLineageBatchIngestResponse {
   }
 
   /**
-   * Received/successful/failed counts for the batch, plus the count of dataset references that were
-   * omitted from otherwise successful events by ingest authorization.
+   * Received/successful/failed counts for the batch, plus the number of dataset references left out
+   * of otherwise successful events because they name a Polaris entity that does not exist.
    *
-   * <p>The omitted count is an aggregate over the whole batch. It identifies neither which dataset
-   * was omitted nor why: a dataset that does not exist and one the caller may not touch are
-   * indistinguishable, so the endpoint is not a membership oracle over the catalog namespace. An
-   * event whose datasets were all omitted still counts as {@code successful} — lineage ingest is
-   * best-effort by design, and failing an engine's job over a lineage-only authorization gap is
-   * worse than recording nothing.
+   * <p>An event that names an existing entity the caller may not use is a failed event, not an
+   * omission. An event whose datasets were all left out still counts as {@code successful}.
    */
   public static final class Summary {
     private final int received;
@@ -108,7 +104,7 @@ public final class OpenLineageBatchIngestResponse {
       return failed;
     }
 
-    /** Dataset references omitted by ingest authorization, for any reason. */
+    /** Dataset references left out because the entity they name does not exist. */
     @JsonProperty("omitted")
     public int omitted() {
       return omitted;
